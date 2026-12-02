@@ -191,6 +191,9 @@ class _Session:
         self._file_lock = threading.Lock()
         self._live_buffer: deque = deque(maxlen=LIVE_BUFFER_SIZE)
         self._clamped_early = 0
+        self._empty_chat = 0  # 聊天消息但文本为空(纯表情等)
+        self._other_methods: dict = {}  # 非聊天 method 计数
+        self._handled = 0
         self._live_seq = 0
         self._live_lock = threading.Lock()
         self._thread = threading.Thread(
@@ -205,9 +208,12 @@ class _Session:
     def stop(self) -> None:
         self._stop_event.set()
         self.segment_end(time.time())
+        top = sorted(self._other_methods.items(), key=lambda kv: -kv[1])[:5]
         print(
             f"[danmaku] 会话结束: {self.record_name} "
-            f"共 {len(self.segments)} 段, 提前钳0弹幕 {self._clamped_early} 条"
+            f"共 {len(self.segments)} 段, 提前钳0弹幕 {self._clamped_early} 条, "
+            f"空文本聊天 {self._empty_chat} 条(纯表情被丢), "
+            f"其他method {sum(self._other_methods.values())} 条 {top}"
         )
 
     # -- 分段台账 --
@@ -266,12 +272,40 @@ class _Session:
 
         asyncio.run(_loop())
 
+    # 已知非聊天/高噪声 method, 单独归类不刷屏
+    _NOISE_METHODS = {
+        "WebcastLikeMessage",
+        "WebcastGiftMessage",
+        "WebcastMemberMessage",
+        "WebcastSocialMessage",
+        "WebcastRoomUserSeqMessage",
+        "WebcastRoomStatsMessage",
+        "WebcastFansclubMessage",
+        "WebcastHeartbeatMessage",
+        "WebcastControlMessage",
+    }
+
     def _handle_message(self, raw: str) -> None:
         try:
-            r = _extract_chat(json.loads(raw))
+            msg = json.loads(raw)
         except Exception:
             return
+        method = msg.get("method", "")
+        self._handled += 1
+        if self._handled % 2000 == 0:
+            top3 = sorted(self._other_methods.items(), key=lambda kv: -kv[1])[:3]
+            print(
+                f"[danmaku] 中场统计 {self.record_name}: 已处理 {self._handled} 条, "
+                f"空文本聊天 {self._empty_chat}, 其他method {sum(self._other_methods.values())} {top3}"
+            )
+        r = _extract_chat(msg)
         if r is None:
+            if method == CHAT_METHOD:
+                # 聊天消息但文本为空: 大概率是纯表情弹幕, 被我们丢弃(暗丢点①)
+                self._empty_chat += 1
+            elif method and method not in self._NOISE_METHODS:
+                # 未识别的非聊天 method: douyinLive 可能没解析出的消息类型(暗丢点②)
+                self._other_methods[method] = self._other_methods.get(method, 0) + 1
             return
         user, text = r
         ts = time.time() - self.anchor
@@ -514,21 +548,29 @@ def playback_events_for(file_path: Path) -> dict | None:
     anchor = float(session["anchor"])
     offset = float(seg["spawn"]) - anchor
     if "%03d" in seg["file"]:
-        pattern = re.compile(
-            re.escape(Path(seg["file"]).name).replace(r"%03d", r"(\d{3})")
-        )
-        m = pattern.fullmatch(file_path.name)
-        idx = int(m.group(1)) if m else 1
-        stem_glob = re.escape(Path(seg["file"]).stem).replace(r"%03d", "*")
-        for prev in sorted(file_path.parent.glob(f"{stem_glob}{file_path.suffix}")):
-            mm = pattern.fullmatch(prev.name)
-            if mm and int(mm.group(1)) < idx and prev.exists():
+        # 前序分片: 按"同 stem 前缀 + _三位数字 + 任意扩展名"枚举,
+        # 兼容台账记 .ts 模板而磁盘是转封装 .mp4 的扩展名不一致
+        stem_prefix = re.escape(Path(seg["file"]).stem).replace("_%03d", "")
+        me = re.search(r"_(\d{3})\.[^.]+$", file_path.name)
+        idx = int(me.group(1)) if me else 1
+        for prev in sorted(file_path.parent.iterdir()):
+            if not re.fullmatch(stem_prefix + r"_\d{3}\.[^.]+", prev.name):
+                continue
+            pm = re.search(r"_(\d{3})\.[^.]+$", prev.name)
+            if pm and int(pm.group(1)) < idx and prev.exists():
                 offset += _probe_duration(prev)
 
     events: list = []
     jp = session.get("jsonl")
     spawn = float(seg["spawn"])
-    end = float(seg.get("end") or seg["spawn"])
+    # 录制进行中台账 end=None: 上界不限制(后续分片事件 tso 会超过本片时长,
+    # 播放器进度到不了那个点, 天然不可见); 若误用 spawn 当 end, 窗口塌缩成 1 秒,
+    # 表现为"最新分片只剩开场那一小撮弹幕"(000/001 正常是因为回看时已落盘)
+    end = float(seg["end"]) if seg.get("end") else float("inf")
+    # 本片时长上界: tso 超过本片时长的事件属于后续分片, 不返回
+    # (播放器虽然永远播不到那里, 但不必让 API 白携带多余数据)
+    piece_dur = _probe_duration(file_path) if file_path.exists() else 0.0
+    upper = piece_dur + 0.5 if piece_dur > 0 else float("inf")
     if jp and Path(jp).exists():
         for line in Path(jp).read_text(encoding="utf-8").splitlines():
             try:
@@ -538,7 +580,7 @@ def playback_events_for(file_path: Path) -> dict | None:
             wall = anchor + float(ev.get("ts", 0))
             if spawn - 0.5 <= wall <= end + 0.5:
                 tso = float(ev["ts"]) - offset
-                if tso >= -0.5:
+                if -0.5 <= tso <= upper:
                     events.append(
                         {
                             "ts": round(max(tso, 0.0), 2),
@@ -551,5 +593,10 @@ def playback_events_for(file_path: Path) -> dict | None:
         "count": len(events),
         "gaps": [],
         "merged": False,
+        "debug": {  # 分片偏移映射的中间值, 供排查"弹幕错位"类问题
+            "offset": round(offset, 2),
+            "window": [round(spawn - anchor, 2), round(end - anchor, 2)],
+            "seg_file": seg["file"],
+        },
         "events": events[:MAX_PLAYBACK_EVENTS],
     }

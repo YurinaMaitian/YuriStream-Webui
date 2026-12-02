@@ -158,6 +158,10 @@ v10.2(2026-11-12)改动(v10 验证场两处修正):
      (唯一重叠困惑案: 噪声大行被真实歌段切断)。
  58. 双信号降噪: rec>=50000 的强命中段跳过双信号判定(v10验证场误报4/5, 误报全来自
      强命中段; 强命中=已确定是这首, 无跨歌悬念)。
+ 59. v10.3 C-14 修复: new_titles_kept 定义归位 _learn_alias_from_edits(v9 时误插入
+     补丁函数, 别名学习 NameError 瘫痪约十天且被 except 静默吞掉)——教训重申:
+     except 兜底会掩盖 NameError, 跨函数插入代码后必须验证运行路径。
+
 """
 
 import asyncio
@@ -1359,6 +1363,14 @@ def _learn_alias_from_edits(old: dict, new_segs: list) -> dict:
             if s.get("type") == "song"
         }
         learned: dict = {}
+        # v10.3 C-14 修复: 防投毒守卫引用的 new_titles_kept 定义曾被误插入
+        # _learn_patches_from_edits(v9 失误, 别名学习 NameError 瘫痪约十天),
+        # 现归位于本函数(C-09 防投毒逻辑不变)
+        new_titles_kept = {
+            ((s.get("title") or "").strip() or "未知曲目")
+            for s in new_segs
+            if s.get("type") == "song"
+        }
         for sg in new_segs:
             if sg.get("type") != "song":
                 continue
@@ -1511,14 +1523,6 @@ def _learn_patches_from_edits(old: dict, new_segs: list, video: Path) -> None:
             changed = True
 
         matched_new: set = set()
-        # v9 别名防投毒(C-09): 旧名若在本场仍作为其他行的最终歌名保留
-        # (真唱《天天》与误名《天天》共存场景), 学全局别名会毒化未来真《天天》
-        # 的识别——跳过全局别名, 改名由逐视频补丁承接(补丁层天然防投毒)
-        new_titles_kept = {
-            ((s.get("title") or "").strip() or "未知曲目")
-            for s in new_songs
-            if s.get("type") == "song"
-        }
         for o in old_songs:
             o_start = int(o["start"])
             o_title = (o.get("title") or "").strip() or "未知曲目"

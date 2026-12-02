@@ -30,7 +30,7 @@
             <el-button size="small" class="wide-btn" @click="wide = !wide">{{ wide ? '退出宽屏' : '宽屏' }}</el-button>
 <el-button size="small" class="fs-btn" @click="toggleFs">{{ isFs ? '退出全屏' : '全屏' }}</el-button>
             <el-button size="small" :type="dmOn ? 'primary' : 'default'" plain @click="dmOn = !dmOn">{{ dmOn ? '弹幕 开' : '弹幕 关' }}</el-button>
-<el-dropdown v-if="dmOn" size="small" trigger="click" @command="v => dmZone = v">
+<el-dropdown v-show="dmOn" size="small" trigger="click" @command="v => dmZone = v">
               <el-button size="small" plain>区域 {{ zoneLabel }}</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
@@ -41,7 +41,7 @@
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
-<el-popover v-if="dmOn" placement="top" :width="250" trigger="click">
+<el-popover v-show="dmOn" placement="top" :width="250" trigger="click">
   <template #reference><el-button size="small" plain>弹幕设置</el-button></template>
   <div class="dm-set">
     <div class="dm-set-row"><span class="dm-set-label">字号</span><el-slider v-model="dmSize" :min="12" :max="28" :show-tooltip="false" /></div>
@@ -349,6 +349,21 @@ const liveName = ref('')
 const videoEl = ref(null)
 const playerBox = ref(null)
 const isFs = ref(false)
+function onSeekKeys(e) {
+  if (e.code !== 'ArrowLeft' && e.code !== 'ArrowRight') return
+  const t = e.target
+  const tag = (t && t.tagName) || ''
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || (t && t.isContentEditable)) return
+  if (!videoEl.value) return
+  e.preventDefault()
+  const d = e.code === 'ArrowLeft' ? -3 : 3
+  videoEl.value.currentTime = Math.max(0, videoEl.value.currentTime + d)
+}
+function onVolChange() {
+  if (!videoEl.value) return
+  localStorage.setItem('ys-vol', String(videoEl.value.volume))
+  localStorage.setItem('ys-muted', videoEl.value.muted ? '1' : '0')
+}
 function onVideoClick() {
   const v = videoEl.value
   if (!v) return
@@ -997,6 +1012,8 @@ const dmColorMode = ref(localStorage.getItem('ys-dm-color') || 'white')
 const dmSpacing = ref(parseInt(localStorage.getItem('ys-dm-spacing') || '14'))
 const dmCanvas = ref(null)
 let dmQueue = []            // 回放: 待投放事件(文件本地 ts 排序)
+let dmAllEvents = []        // 回放: 全量事件(拖进度条回退时重建队列用)
+let dmLastT = 0             // 上次调度时的视频时间(检测回退)
 let dmActive = []           // {text, lane, speed, width, x, color, alpha, size}
 let dmSource = null         // EventSource(直播模式)
 let dmLiveRecordName = ''   // 直播 SSE 用的 record_name(仅"正在录制"入口有会话)
@@ -1069,7 +1086,9 @@ async function dmLoadPlayback(p) {
     const res = await fetch(`/api/danmaku?path=${encodeURIComponent(p)}`)
     const data = await res.json()
     if (data.count > 0) {
-      dmQueue = (data.events || []).slice().sort((x, y) => x.ts - y.ts)
+      dmAllEvents = (data.events || []).slice().sort((x, y) => x.ts - y.ts)
+      dmQueue = dmAllEvents.slice()
+      dmLastT = 0
       dmStart()
     }
   } catch { /* 无弹幕档案则忽略 */ }
@@ -1083,8 +1102,8 @@ function syncLiveDanmaku() {
   dmSource.addEventListener('danmaku', e => {
     try {
       const ev = JSON.parse(e.data)
-      if (videoEl.value && videoEl.value.paused) {
-        if (dmLiveHold.length < 40) dmLiveHold.push(ev)
+      if (document.hidden || (videoEl.value && videoEl.value.paused)) {
+        if (dmLiveHold.length < 40) dmLiveHold.push(ev)  // 后台/暂停暂存, 恢复后补投
       } else dmSpawn(ev.text, ev.user)
     } catch { /* 结束帧忽略 */ }
   })
@@ -1199,8 +1218,14 @@ function dmArmDraw() {
 function dmScheduler() {
   try {
     if (!dmOn.value || !videoEl.value) return
+    if (document.hidden) return  // 后台标签页: rAF 冻结, 此时投放会堆在同一起点造成回前台重叠
     if (videoEl.value.paused) return  // 冻结: 不投放不补投
     const t = videoEl.value.currentTime
+    if (liveUrl.value === '' && t < dmLastT - 1.5) {
+      // 拖进度条回退: 已播过的事件早已出队, 必须用全量重建, 否则弹幕永远不出现
+      dmQueue = dmAllEvents.filter(e => e.ts >= t - 2)
+    }
+    dmLastT = t
     while (liveUrl.value === '' && dmQueue.length && dmQueue[0].ts <= t + 0.15) {
       const ev = dmQueue.shift()
       if (ev.ts >= t - 2.0) dmSpawn(ev.text, ev.user)
@@ -1227,6 +1252,8 @@ function dmStop() { if (dmTimer) { clearInterval(dmTimer); dmTimer = null } }
 
 function dmClear() {
   dmQueue = []
+  dmAllEvents = []
+  dmLastT = 0
   dmLiveHold = []
   dmActive = []
   laneState.fill(null)
@@ -1310,11 +1337,17 @@ onMounted(() => {
     if (videoEl.value) {
       videoEl.value.addEventListener('pause', dmSyncPause)
       videoEl.value.addEventListener('play', dmSyncPause)
+      videoEl.value.addEventListener('volumechange', onVolChange)
+      // 音量/静音记忆
+      const sv = parseFloat(localStorage.getItem('ys-vol') || '1')
+      if (Number.isFinite(sv)) videoEl.value.volume = Math.min(1, Math.max(0, sv))
+      videoEl.value.muted = localStorage.getItem('ys-muted') === '1'
     }
   })
   timer = setInterval(() => { nowTs.value = Date.now(); refresh() }, 5000)
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onSpaceToggle)
+  window.addEventListener('keydown', onSeekKeys)
   document.addEventListener('fullscreenchange', onFsChange)
   playerBox.value?.addEventListener('mousemove', fsUiWake)
   playerBox.value?.addEventListener('touchstart', fsUiWake)
@@ -1325,12 +1358,14 @@ onUnmounted(() => {
   if (videoEl.value) {
     videoEl.value.removeEventListener('pause', dmSyncPause)
     videoEl.value.removeEventListener('play', dmSyncPause)
+    videoEl.value.removeEventListener('volumechange', onVolChange)
   }
   dmStop()
   dmClear()
   dmDisconnectLive()
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onSpaceToggle)
+  window.removeEventListener('keydown', onSeekKeys)
   document.removeEventListener('fullscreenchange', onFsChange)
   playerBox.value?.removeEventListener('mousemove', fsUiWake)
   playerBox.value?.removeEventListener('touchstart', fsUiWake)
