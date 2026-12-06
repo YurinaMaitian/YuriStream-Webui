@@ -399,16 +399,22 @@ def build_merged_danmaku(sources: list[Path], out_path: Path) -> dict | None:
     matched: list = []
     for src in sources:
         for led, data in ledgers.items():
+            hit = None
             for seg in data["segments"]:
                 if _seg_matches(seg["file"], src):
-                    matched.append(
-                        {
-                            **seg,
-                            "anchor": float(data["anchor"]),
-                            "jsonl": data.get("jsonl"),
-                        }
-                    )
+                    hit = seg
                     break
+            if hit is not None:
+                matched.append(
+                    {
+                        **hit,
+                        "anchor": float(data["anchor"]),
+                        "jsonl": data.get("jsonl"),
+                    }
+                )
+                # 每源文件只归属一条分段: 内层 break 只退一层的话,
+                # 同名残留台账会让同一文件重复计入(prefix double count)
+                break
 
     if not matched:
         return None
@@ -419,8 +425,25 @@ def build_merged_danmaku(sources: list[Path], out_path: Path) -> dict | None:
     for m in matched:
         f = Path(m["file"])
         dur = 0.0
-        if "%03d" not in m["file"] and f.exists():
-            dur = _probe_duration(f)
+        if "%03d" not in m["file"]:
+            if f.exists():
+                dur = _probe_duration(f)
+            else:
+                # 台账记 .ts 但原件已清理: 同 stem 转封装产物(如 .mp4)兜底探测,
+                # 避免退回"end-spawn"墙钟时长把断流缺口也计进 prefix
+                for alt in sorted(f.parent.iterdir()) if f.parent.exists() else []:
+                    if (
+                        alt.is_file()
+                        and alt.stem == f.stem
+                        and alt.suffix
+                        not in (
+                            ".json",
+                            ".jsonl",
+                        )
+                    ):
+                        dur = _probe_duration(alt)
+                        if dur > 0:
+                            break
         if dur <= 0:
             dur = max(0.0, float(m.get("end") or m["spawn"]) - float(m["spawn"]))
         m["dur"] = dur
@@ -509,6 +532,32 @@ def build_merged_danmaku(sources: list[Path], out_path: Path) -> dict | None:
 MAX_PLAYBACK_EVENTS = 50000
 
 
+def _piece_offset(file_path: Path, seg: dict, anchor: float) -> float:
+    """分片文件在合并时间轴上的偏移 = 本段 spawn-anchor + 前序分片实际时长之和。
+    前序分片按分片序号去重: ts 原件与转封装 mp4 并存时同一片不会双计,
+    否则 offset 翻倍, 表现为"切片之间弹幕互相串"(非秒级偏差)。"""
+    offset = float(seg["spawn"]) - anchor
+    if "%03d" not in seg["file"]:
+        return offset
+    # 前序分片: 按"同 stem 前缀 + _三位数字 + 任意扩展名"枚举,
+    # 兼容台账记 .ts 模板而磁盘是转封装 .mp4 的扩展名不一致
+    stem_prefix = re.escape(Path(seg["file"]).stem).replace("_%03d", "")
+    me = re.search(r"_(\d{3})\.[^.]+$", file_path.name)
+    idx = int(me.group(1)) if me else 1
+    counted: set = set()
+    for prev in sorted(file_path.parent.iterdir()):
+        if not re.fullmatch(stem_prefix + r"_\d{3}\.[^.]+", prev.name):
+            continue
+        pm = re.search(r"_(\d{3})\.[^.]+$", prev.name)
+        if pm and int(pm.group(1)) < idx and prev.exists():
+            pi = int(pm.group(1))
+            if pi in counted:
+                continue
+            counted.add(pi)
+            offset += _probe_duration(prev)
+    return offset
+
+
 def playback_events_for(file_path: Path) -> dict | None:
     """
     为单个录像文件生成"文件本地时间轴"的弹幕事件(回放播放器用):
@@ -546,19 +595,7 @@ def playback_events_for(file_path: Path) -> dict | None:
         return None
 
     anchor = float(session["anchor"])
-    offset = float(seg["spawn"]) - anchor
-    if "%03d" in seg["file"]:
-        # 前序分片: 按"同 stem 前缀 + _三位数字 + 任意扩展名"枚举,
-        # 兼容台账记 .ts 模板而磁盘是转封装 .mp4 的扩展名不一致
-        stem_prefix = re.escape(Path(seg["file"]).stem).replace("_%03d", "")
-        me = re.search(r"_(\d{3})\.[^.]+$", file_path.name)
-        idx = int(me.group(1)) if me else 1
-        for prev in sorted(file_path.parent.iterdir()):
-            if not re.fullmatch(stem_prefix + r"_\d{3}\.[^.]+", prev.name):
-                continue
-            pm = re.search(r"_(\d{3})\.[^.]+$", prev.name)
-            if pm and int(pm.group(1)) < idx and prev.exists():
-                offset += _probe_duration(prev)
+    offset = _piece_offset(file_path, seg, anchor)
 
     events: list = []
     jp = session.get("jsonl")
@@ -600,3 +637,111 @@ def playback_events_for(file_path: Path) -> dict | None:
         },
         "events": events[:MAX_PLAYBACK_EVENTS],
     }
+
+
+# ---------------- 删除录像时的弹幕联动清理(webapi 用) ----------------
+
+
+def delete_danmaku_for(file_path: Path) -> dict:
+    """
+    删除单个录像文件时联动清理弹幕档案:
+    - 合并产物: 删同 stem 的 {stem}.danmaku.json;
+    - 整场档案: 定位台账分段, 从 jsonl 剔除该文件覆盖的墙钟窗口事件——
+      模板段(单进程自分段)按"本片 offset + 本片时长"圈定窗口, 具体段(断流重录)
+      直接用 [spawn, end](end 缺失则到下一段 spawn);
+    - 剔除后 jsonl 无剩余事件 → 整场档案(jsonl + segments.json)一并删除;
+      具体段被移除后同步更新台账条目, 合并重映射自然不再含该段。
+    必须在录像文件被移动/删除之前调用(本片时长依赖文件在盘)。
+    """
+    result: dict = {"removed": False, "merged_events": 0, "events_dropped": 0}
+
+    merged = file_path.parent / f"{file_path.stem}.danmaku.json"
+    if merged.exists():
+        try:
+            data = json.loads(merged.read_text(encoding="utf-8"))
+            result["merged_events"] = int(data.get("count") or 0)
+        except Exception:
+            pass
+        merged.unlink(missing_ok=True)
+        result["removed"] = True
+
+    session = seg = None
+    for led in sorted(file_path.parent.glob("*.danmaku.segments.json")):
+        try:
+            data = json.loads(led.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for s in data.get("segments", []):
+            if _seg_matches(s["file"], file_path):
+                session, seg = data, s
+                break
+        if session is not None:
+            break
+    if session is None:
+        return result
+
+    anchor = float(session["anchor"])
+    spawn = float(seg["spawn"])
+    remove_seg_entry = False
+    if "%03d" in seg["file"]:
+        # 模板段: 窗口 = 本片在合并时间轴上的 [offset, offset + 本片时长]
+        offset = _piece_offset(file_path, seg, anchor)
+        piece_dur = _probe_duration(file_path)
+        if piece_dur <= 0:
+            return result  # 文件已不在盘, 无法圈定窗口, 不动整场档案
+        w_lo, w_hi = anchor + offset, anchor + offset + piece_dur
+    else:
+        # 具体段: [spawn, end]; end 缺失则到下一段 spawn(期间无录像, 事件本就应剔除)
+        w_lo = spawn
+        w_hi = float(seg["end"]) if seg.get("end") else float("inf")
+        segs = session.get("segments", [])
+        i = next((k for k, s in enumerate(segs) if s is seg), -1)
+        for cand in segs[i + 1 :]:
+            nxt = float(cand["spawn"])
+            if w_hi == float("inf") or nxt < w_hi:
+                w_hi = nxt
+        remove_seg_entry = True
+
+    jp = session.get("jsonl")
+    if not jp or not Path(jp).exists():
+        return result
+    kept: list = []
+    for line in Path(jp).read_text(encoding="utf-8").splitlines():
+        try:
+            ev = json.loads(line)
+        except Exception:
+            kept.append(line)
+            continue
+        wall = anchor + float(ev.get("ts", 0))
+        if w_lo - 0.5 <= wall <= w_hi + 0.5:
+            result["events_dropped"] += 1
+        else:
+            kept.append(line)
+
+    led_path = Path(str(jp).replace(".danmaku.jsonl", ".danmaku.segments.json"))
+    if result["events_dropped"]:
+        Path(jp).write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    if not kept:
+        # 整场弹幕已无载体文件: 档案整体删除
+        Path(jp).unlink(missing_ok=True)
+        led_path.unlink(missing_ok=True)
+        result["archive_deleted"] = True
+    elif remove_seg_entry and led_path.exists():
+        try:
+            led_data = json.loads(led_path.read_text(encoding="utf-8"))
+            led_data["segments"] = [
+                s
+                for s in led_data.get("segments", [])
+                if not (
+                    float(s.get("spawn")) == spawn
+                    and _seg_matches(s["file"], file_path)
+                )
+            ]
+            led_path.write_text(
+                json.dumps(led_data, ensure_ascii=False), encoding="utf-8"
+            )
+            result["seg_entry_removed"] = True
+        except Exception as e:
+            print(f"[danmaku] 台账更新失败: {e}")
+    result["removed"] = True
+    return result

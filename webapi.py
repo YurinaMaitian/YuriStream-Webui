@@ -1089,8 +1089,14 @@ def recording_delete(path: str, confirm: bool = False):
         except Exception:
             pass
     dest = trash / f"{int(now)}_{target.name}"
+    # 弹幕联动清理: 必须在 rename 前做(本片时长依赖文件在盘)
+    _dm_info: dict | None = None
+    try:
+        _dm_info = _danmu_collector.delete_danmaku_for(target)
+    except Exception as _e:
+        _dm_info = {"error": str(_e)}
     target.rename(dest)
-    return {"ok": True, "trashed": target.name}
+    return {"ok": True, "trashed": target.name, "danmaku": _dm_info}
 
 
 # ---------------- B站相关（风控期间占位，返回明确提示） ----------------
